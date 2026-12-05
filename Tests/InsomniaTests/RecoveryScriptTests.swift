@@ -4498,7 +4498,7 @@ final class RecoveryScriptTests: XCTestCase {
         XCTAssertFalse(fx.exists(fx.plist))
     }
 
-    func testNativePackageRefusesToReplaceAnotherAccountsRule() throws {
+    func testNativePackagePreservesAnExistingPermissionsRule() throws {
         let script = try stageNativePackage(asRoot: true)
         try FileManager.default.createDirectory(at: fx.sudoers.deletingLastPathComponent(), withIntermediateDirectories: true)
         let previousRule = "another ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0\n"
@@ -4506,10 +4506,10 @@ final class RecoveryScriptTests: XCTestCase {
 
         let r = try fx.run(script, ["--from-package", fx.uid])
 
-        XCTAssertNotEqual(r.status, 0, r.stdout)
-        XCTAssertTrue(r.stderr.contains("differs from the rule for tester"), r.stderr)
+        XCTAssertEqual(r.status, 0, r.stderr + r.stdout)
         XCTAssertEqual(try String(contentsOf: fx.sudoers, encoding: .utf8), previousRule)
-        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("sudo ") || $0.hasPrefix("launchctl ") })
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("sudo ") })
+        XCTAssertTrue(fx.calls().contains { $0.hasPrefix("launchctl asuser \(fx.uid) ") })
     }
 
     func testNativePackageChecksTheEmbeddedHashBeforeChangingTheInstall() throws {
@@ -4556,6 +4556,21 @@ final class RecoveryScriptTests: XCTestCase {
         XCTAssertFalse(calls.contains { $0.hasPrefix("sudo install ") || $0.hasPrefix("osascript ") })
         XCTAssertEqual(try fx.stateJSON()["sleepDisabledByUs"] as? Bool, false)
         XCTAssertTrue(fx.exists(fx.installedBackstop))
+    }
+
+    func testNativePackageKeepsTheOldInstallWhenTheUserCannotRestorePowerSettings() throws {
+        let script = try stageNativePackage()
+        try fx.writePreviousApp()
+        try "trusted".write(to: fx.plist, atomically: true, encoding: .utf8)
+        fx.setMode("sudo", "rule-not-effective")
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertNotEqual(r.status, 0, r.stdout)
+        XCTAssertTrue(r.stderr.contains("pmset' is still not permitted"), r.stderr)
+        XCTAssertEqual(try fx.installedBinaryFirstLine(), "previous")
+        XCTAssertEqual(try String(contentsOf: fx.plist, encoding: .utf8), "trusted")
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("launchctl ") })
     }
 
     // MARK: - install.sh --app (a prebuilt bundle, as from a release zip)

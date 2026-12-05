@@ -310,14 +310,6 @@ $account ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0
 $account ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 1
 $account ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 0
 SUDO
-  # This is a shared system path. A package for a different logged-in user
-  # must not revoke the previous user's ability to restore power settings.
-  if [[ -n "$PACKAGE_UID" && ( -e "$SUDOERS" || -L "$SUDOERS" ) ]]; then
-    if [[ -L "$SUDOERS" || ! -f "$SUDOERS" ]] || ! /usr/bin/cmp -s "$TMP_SUDOERS" "$SUDOERS"; then
-      echo "The existing Insomnia rule at $SUDOERS differs from the rule for $account. Nothing was changed." >&2
-      return 1
-    fi
-  fi
   if "$SUDO" visudo -cf "$TMP_SUDOERS" >/dev/null; then
     "$SUDO" install -m 0440 -o root -g wheel "$TMP_SUDOERS" "$SUDOERS"
   else
@@ -442,18 +434,22 @@ fi
 if [[ -n "$PACKAGE_UID" && "$UID_NUM" == 0 ]]; then
   # Installer has already authenticated. Only write the rule as root. The
   # app, backstop and journal must be handled within the user's GUI session.
-  account="$("$ID" -nu "$PACKAGE_UID")"
-  if [[ ! "$account" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
-    echo "The logged-in account cannot be used in the Insomnia permissions rule." >&2
-    exit 1
-  fi
   pgrep_rc=0
   bounded "$PGREP" -x Insomnia || pgrep_rc=$?
   if (( pgrep_rc != 1 )); then
     echo "Insomnia must be closed before installing. Quit it from the menu bar and reopen the package." >&2
     exit 1
   fi
-  install_pmset_rule "$account"
+  # Keep a prior grant, which may be needed for another user's recovery.
+  # The unprivileged phase checks whether the grant works for this account.
+  if [[ ! -e "$SUDOERS" && ! -L "$SUDOERS" ]]; then
+    account="$("$ID" -nu "$PACKAGE_UID")"
+    if [[ ! "$account" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+      echo "The logged-in account cannot be used in the Insomnia permissions rule." >&2
+      exit 1
+    fi
+    install_pmset_rule "$account"
+  fi
   "$LAUNCHCTL" asuser "$PACKAGE_UID" "$SUDO" -n -H -u "#$PACKAGE_UID" \
     "$SCRIPT_DIR/install.sh" --from-package "$PACKAGE_UID"
   exit 0
