@@ -320,6 +320,8 @@ def markdown_report(report: dict[str, Any]) -> str:
                 f"- Code signature: verified with `codesign --verify --strict`",
             ]
         )
+        if package.get("installer_path"):
+            rows.append(f"- Native local installer: `{package['installer_path']}`")
     else:
         rows.append("Packaging did not complete.")
     if report.get("error"):
@@ -488,6 +490,9 @@ def main(argv: list[str] | None = None) -> int:
         shell_scripts = sorted((worktree / "scripts").glob("*.sh")) + sorted(
             (worktree / ".github" / "scripts").glob("*.sh")
         )
+        postinstall = worktree / "scripts" / "installer" / "postinstall"
+        if postinstall.is_file():
+            shell_scripts.append(postinstall)
         for shell_script in shell_scripts:
             relative = shell_script.relative_to(worktree).as_posix()
             step(f"Bash syntax: {relative}", ["/bin/bash", "-n", relative], worktree)
@@ -518,6 +523,40 @@ def main(argv: list[str] | None = None) -> int:
         bin_path = Path(bin_result["output"].splitlines()[-1].strip())
         report["package"] = verify_package(worktree, app, bin_path)
         step("Verify temporary app signature", ["/usr/bin/codesign", "--verify", "--strict", str(app)], worktree)
+        if (worktree / "scripts" / "build-installer.sh").is_file():
+            installer = package_out / "Insomnia.pkg"
+            step(
+                "Build native installer",
+                ["scripts/build-installer.sh", "--app", str(app), "--output", str(installer)],
+                worktree,
+            )
+            expanded = package_out / "expanded-installer"
+            step("Expand native installer", ["/usr/sbin/pkgutil", "--expand-full", str(installer), str(expanded)], worktree)
+            embedded = expanded / "install.pkg" / "Scripts"
+            if (expanded / "install.pkg" / "Payload").exists():
+                raise VerificationError("native installer must replace the app under the recovery lock")
+            for name, source in (("install.sh", worktree / "scripts" / "install.sh"), ("postinstall", postinstall)):
+                if not os.access(embedded / name, os.X_OK) or sha256(embedded / name) != sha256(source):
+                    raise VerificationError(f"native installer does not contain the executable {name}")
+            cdhash = (embedded / "Insomnia.cdhash").read_text(encoding="utf-8").strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", cdhash):
+                raise VerificationError("native installer does not contain a valid app code hash")
+            requirement = f'-R=cdhash H"{cdhash}"'
+            for name, bundle in (("source", app), ("embedded", embedded / "Insomnia.app")):
+                step(
+                    f"Verify {name} app code hash",
+                    ["/usr/bin/codesign", "--verify", "--deep", "--strict", requirement, str(bundle)],
+                    worktree,
+                )
+            choices = step(
+                "Read native installer choices",
+                ["/usr/sbin/installer", "-pkg", str(installer), "-target", "/", "-showChoicesXML"],
+                worktree,
+                stream_output=False,
+            )
+            if "#install.pkg" not in choices["output"]:
+                raise VerificationError("macOS Installer did not select the Insomnia component")
+            report["package"]["installer_path"] = str(installer)
 
         inventory_result = step("List Swift tests", ["swift", "test", "list"], worktree, stream_output=False)
         inventory = parse_test_inventory(inventory_result["output"])

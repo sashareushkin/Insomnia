@@ -58,6 +58,8 @@ CODESIGN=/usr/bin/codesign
 DITTO=/usr/bin/ditto
 CHMOD=/bin/chmod
 SYSCTL=/usr/sbin/sysctl
+STAT=/usr/bin/stat
+ID=/usr/bin/id
 LOCKF=/usr/bin/lockf
 MV=/bin/mv
 RM=/bin/rm
@@ -72,6 +74,8 @@ CALL_TIMEOUT_SECONDS=30
 
 # What a prebuilt bundle (--app) must be.
 BUNDLE_ID=com.kgarg.insomnia
+PKG_STAGE_PREFIX=/private/tmp/insomnia-pkg.
+PKG_STAGE_OWNER_AND_MODE=0:755
 
 # The folder this script is in. build-app.sh and backstop.sh are taken from
 # there, and only when it is the scripts/ folder of a source checkout, with
@@ -225,14 +229,31 @@ loaded_state() { # -> yes | no | unknown:<rc>
 
 PREBUILT=""
 ALLOW_UNVERIFIED_ORIGIN=0
+PACKAGE_UID=""
 while (( $# )); do
   case "$1" in
     --app) [[ $# -ge 2 ]] || { usage; exit 2; }; PREBUILT="$2"; shift 2 ;;
     --allow-unverified-origin) ALLOW_UNVERIFIED_ORIGIN=1; shift ;;
+    --from-package) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{2,9}$ ]] || exit 2; PACKAGE_UID="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage; exit 2 ;;
   esac
 done
+if [[ -n "$PACKAGE_UID" ]]; then
+  if [[ -n "$PREBUILT" || "$ALLOW_UNVERIFIED_ORIGIN" != 0 ||
+        ( "$UID_NUM" != 0 && "$UID_NUM" != "$PACKAGE_UID" ) ||
+        "$SCRIPT_DIR" != "$PKG_STAGE_PREFIX"?????? || -L "$SCRIPT_DIR" ||
+        "$("$STAT" -f '%u:%Lp' "$SCRIPT_DIR")" != "$PKG_STAGE_OWNER_AND_MODE" ]]; then
+    echo "Packaged installation requires the private staging directory created by macOS Installer." >&2
+    exit 1
+  fi
+  PACKAGE_CDHASH="$(<"$SCRIPT_DIR/Insomnia.cdhash")"
+  if [[ ! "$PACKAGE_CDHASH" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "The package has no valid code hash for Insomnia.app." >&2
+    exit 1
+  fi
+  PREBUILT="$SCRIPT_DIR/Insomnia.app"
+fi
 if (( ALLOW_UNVERIFIED_ORIGIN )) && [[ -z "$PREBUILT" ]]; then
   echo "--allow-unverified-origin applies to --app only; a source build has no download to vouch for." >&2
   usage
@@ -277,6 +298,24 @@ pmset_rule_effective() {
     && pmset_rule_check -a disablesleep 0 \
     && pmset_rule_check -b lowpowermode 1 \
     && pmset_rule_check -b lowpowermode 0
+}
+
+install_pmset_rule() {
+  local account="$1"
+  TMP_SUDOERS="$("$MKTEMP")"
+  cat > "$TMP_SUDOERS" <<SUDO
+# Installed by Insomnia install.sh. Exactly four commands, nothing else.
+$account ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1
+$account ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0
+$account ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 1
+$account ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 0
+SUDO
+  if "$SUDO" visudo -cf "$TMP_SUDOERS" >/dev/null; then
+    "$SUDO" install -m 0440 -o root -g wheel "$TMP_SUDOERS" "$SUDOERS"
+  else
+    echo "sudoers file failed validation (or sudo did not authenticate); not installed. Nothing was changed." >&2
+    return 1
+  fi
 }
 
 cleanup() {
@@ -351,9 +390,14 @@ if [[ -n "$PREBUILT" ]]; then
   # not read who signed it. Releases are ad-hoc signed and not notarized
   # (docs/releasing.md). What ties a zip to this repository's Release
   # workflow is the checksum and the attestation, which only the user can
-  # check, so every prebuilt bundle needs --allow-unverified-origin, the flag
-  # that says they did.
-  if (( ALLOW_UNVERIFIED_ORIGIN )); then
+  # check. A release zip needs --allow-unverified-origin, the flag that says
+  # they did. A native package carries its own expected code hash.
+  if [[ -n "$PACKAGE_UID" ]]; then
+    if ! "$CODESIGN" --verify --strict "-R=cdhash H\"$PACKAGE_CDHASH\"" "$CHECKED_APP"; then
+      echo "The app does not match the build embedded in this installer. Nothing was changed." >&2
+      exit 1
+    fi
+  elif (( ALLOW_UNVERIFIED_ORIGIN )); then
     echo "WARNING: the origin of Insomnia $PREBUILT_VERSION is not verified. Its signature shows the bundle is intact, not who made it."
     echo "--allow-unverified-origin: installing it anyway. Its backstop.sh will run as you at login and every 60 s."
     echo "Continue only if you checked the zip yourself with SHA256SUMS and 'gh attestation verify' (README, Install)."
@@ -387,20 +431,31 @@ fi
 #    The password prompt comes first: until the rule is installed and proven
 #    effective, the running app is not asked to quit and neither the bundle
 #    (backstop.sh included) nor the LaunchAgent are touched.
-step "Writing $SUDOERS (requires your password once)"
-TMP_SUDOERS="$("$MKTEMP")"
-cat > "$TMP_SUDOERS" <<SUDO
-# Installed by Insomnia install.sh. Exactly four commands, nothing else.
-$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1
-$USER ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0
-$USER ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 1
-$USER ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 0
-SUDO
-if "$SUDO" visudo -cf "$TMP_SUDOERS" >/dev/null; then
-  "$SUDO" install -m 0440 -o root -g wheel "$TMP_SUDOERS" "$SUDOERS"
-else
-  echo "sudoers file failed validation (or sudo did not authenticate); not installed. Nothing was changed." >&2
-  exit 1
+if [[ -n "$PACKAGE_UID" && "$UID_NUM" == 0 ]]; then
+  # Installer has already authenticated. Only write the rule as root. The
+  # app, backstop and journal must be handled within the user's GUI session.
+  pgrep_rc=0
+  bounded "$PGREP" -x Insomnia || pgrep_rc=$?
+  if (( pgrep_rc != 1 )); then
+    echo "Insomnia must be closed before installing. Quit it from the menu bar and reopen the package." >&2
+    exit 1
+  fi
+  # Keep a prior grant, which may be needed for another user's recovery.
+  # The unprivileged phase checks whether the grant works for this account.
+  if [[ ! -e "$SUDOERS" && ! -L "$SUDOERS" ]]; then
+    account="$("$ID" -nu "$PACKAGE_UID")"
+    if [[ ! "$account" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+      echo "The logged-in account cannot be used in the Insomnia permissions rule." >&2
+      exit 1
+    fi
+    install_pmset_rule "$account"
+  fi
+  "$LAUNCHCTL" asuser "$PACKAGE_UID" "$SUDO" -n -H -u "#$PACKAGE_UID" \
+    "$SCRIPT_DIR/install.sh" --from-package "$PACKAGE_UID"
+  exit 0
+elif [[ -z "$PACKAGE_UID" ]]; then
+  step "Writing $SUDOERS (requires your password once)"
+  install_pmset_rule "$USER"
 fi
 # The backstop cannot undo anything without the rule, so stop here. Checked
 # again once this run holds the recovery lock (step 5).
@@ -429,6 +484,10 @@ step "Staging Insomnia.app"
 # quit while it has unresolved recovery work; that refusal stands (no pkill),
 # and nothing of the old install is overwritten while it is still running.
 if "$PGREP" -x Insomnia >/dev/null 2>&1; then
+  if [[ -n "$PACKAGE_UID" ]]; then
+    echo "Insomnia must be closed before installing. Quit it from the menu bar and reopen the package." >&2
+    exit 1
+  fi
   echo "Insomnia is running; quitting it first (this ends any session)."
   "$OSASCRIPT" -e 'tell application id "com.kgarg.insomnia" to quit' >/dev/null 2>&1 || true
   for (( i = 0; i < QUIT_WAIT_SECONDS; i++ )); do
@@ -666,7 +725,9 @@ so they still match each other; the new build was discarded."
   # A zip has it only inside the bundle at $PREBUILT, and the checked private
   # copy is deleted when this script exits; the original may have changed
   # since the check, so the step is this script again, which checks a new copy.
-  if [[ -n "$PREBUILT" ]]; then
+  if [[ -n "$PACKAGE_UID" ]]; then
+    manual_step="Reopen the Insomnia package once recovery succeeds."
+  elif [[ -n "$PREBUILT" ]]; then
     manual_step="Or rerun this script. It checks a new private
 copy of the bundle and runs that copy's recovery before it replaces the app
 or the LaunchAgent:
@@ -1119,6 +1180,10 @@ fi
 
 # 7. Done --------------------------------------------------------------------
 step "Installed"
+if [[ -n "$PACKAGE_UID" ]]; then
+  printf 'Insomnia is available at %s\n' "$APP"
+  exit 0
+fi
 # The uninstaller shipped beside this script: scripts/ in a checkout, the
 # zip's top level in a release (which may be unpacked inside a checkout).
 UNINSTALL="$SCRIPT_DIR/uninstall.sh"
