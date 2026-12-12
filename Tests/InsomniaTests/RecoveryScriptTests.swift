@@ -4456,6 +4456,123 @@ final class RecoveryScriptTests: XCTestCase {
         XCTAssertEqual(try fx.contents(of: fx.plist.deletingLastPathComponent()), ["com.insomnia.backstop.plist"])
     }
 
+    // MARK: - macOS Installer handoff
+
+    private let packageCodeHash = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
+
+    private func stageNativePackage(asRoot: Bool = false) throws -> URL {
+        try fx.prepareInstall()
+        let directory = fx.root.appendingPathComponent("insomnia-pkg.ABC123", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+        try fm.moveItem(at: fx.writePrebuiltApp(), to: directory.appendingPathComponent("Insomnia.app"))
+        try "\(packageCodeHash)\n".write(to: directory.appendingPathComponent("Insomnia.cdhash"), atomically: true, encoding: .utf8)
+        let id = fx.bin.appendingPathComponent("id")
+        try TestScripts.write("#!/bin/bash\n[[ \"$*\" == '-nu \(fx.uid)' ]] || exit 1\necho tester\n", to: id)
+        try fx.writeInstallCopies(extraConstants: [
+            "PKG_STAGE_PREFIX": fx.root.appendingPathComponent("insomnia-pkg.").path,
+            "PKG_STAGE_OWNER_AND_MODE": "\(fx.uid):755",
+            "UID_NUM": asRoot ? "0" : fx.uid,
+            "ID": id.path,
+        ])
+        let script = directory.appendingPathComponent("install.sh")
+        try fm.copyItem(at: fx.installRedirected, to: script)
+        return script
+    }
+
+    func testNativePackageOnlyAuthorizesTheTargetUserBeforeDelegating() throws {
+        let script = try stageNativePackage(asRoot: true)
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertEqual(r.status, 0, r.stderr + r.stdout)
+        let calls = fx.calls()
+        let permission = try XCTUnwrap(calls.firstIndex { $0.hasPrefix("sudo install ") })
+        let delegate = try XCTUnwrap(calls.firstIndex { $0.hasPrefix("launchctl asuser \(fx.uid) ") })
+        XCTAssertLessThan(permission, delegate, "the rule is written before switching to the GUI user")
+        XCTAssertTrue(calls[delegate].hasSuffix(" -n -H -u #\(fx.uid) \(script.path) --from-package \(fx.uid)"))
+        let rule = try String(contentsOf: fx.sudoers, encoding: .utf8)
+        XCTAssertEqual(rule.split(separator: "\n").filter { !$0.hasPrefix("#") }.count, 4)
+        XCTAssertTrue(rule.split(separator: "\n").filter { !$0.hasPrefix("#") }.allSatisfy { $0.hasPrefix("tester ALL=") })
+        XCTAssertFalse(fx.exists(fx.app), "the privileged phase never writes a user-owned app")
+        XCTAssertFalse(fx.exists(fx.plist))
+    }
+
+    func testNativePackagePreservesAnExistingPermissionsRule() throws {
+        let script = try stageNativePackage(asRoot: true)
+        try FileManager.default.createDirectory(at: fx.sudoers.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let previousRule = "another ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0\n"
+        try previousRule.write(to: fx.sudoers, atomically: true, encoding: .utf8)
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertEqual(r.status, 0, r.stderr + r.stdout)
+        XCTAssertEqual(try String(contentsOf: fx.sudoers, encoding: .utf8), previousRule)
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("sudo ") })
+        XCTAssertTrue(fx.calls().contains { $0.hasPrefix("launchctl asuser \(fx.uid) ") })
+    }
+
+    func testNativePackageChecksTheEmbeddedHashBeforeChangingTheInstall() throws {
+        let script = try stageNativePackage(asRoot: true)
+        fx.setMode("codesign", "requirement-verify-fails")
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertNotEqual(r.status, 0, r.stdout)
+        XCTAssertTrue(r.stderr.contains("does not match the build embedded"), r.stderr)
+        XCTAssertTrue(fx.calls().contains { $0.hasPrefix("codesign --verify --strict -R=cdhash H\"\(packageCodeHash)\"") })
+        XCTAssertFalse(fx.exists(fx.sudoers))
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("sudo ") || $0.hasPrefix("launchctl ") })
+    }
+
+    func testNativePackageWaitsForTheUserToCloseInsomniaBeforeAuthorizing() throws {
+        let script = try stageNativePackage(asRoot: true)
+        try fx.writePreviousApp()
+        fx.setMode("pgrep", "0")
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertNotEqual(r.status, 0, r.stdout)
+        XCTAssertTrue(r.stderr.contains("Insomnia must be closed"), r.stderr)
+        XCTAssertEqual(try fx.installedBinaryFirstLine(), "previous")
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("sudo ") || $0.hasPrefix("osascript ") })
+    }
+
+    func testNativePackageUpgradeRestoresTheJournalAsTheUserBeforeReplacingTheAgent() throws {
+        let script = try stageNativePackage()
+        try fx.writePreviousApp()
+        try "trusted".write(to: fx.plist, atomically: true, encoding: .utf8)
+        try fx.writeState(#"{"sleepDisabledByUs":true,"lowPowerSetByUs":false,"frozenProcesses":[],"dockerFrozen":false}"#)
+        fx.setMode("launchctl", "loaded")
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertEqual(r.status, 0, r.stderr + r.stdout)
+        let calls = fx.calls()
+        let restore = try XCTUnwrap(calls.firstIndex(of: "sudo -n \(fx.fakePmset) -a disablesleep 0"))
+        let unload = try XCTUnwrap(calls.firstIndex(of: "launchctl bootout gui/\(fx.uid)/com.insomnia.backstop"))
+        XCTAssertLessThan(restore, unload)
+        XCTAssertTrue(calls.contains("launchctl LOCK-HELD during bootstrap"))
+        XCTAssertFalse(calls.contains { $0.hasPrefix("sudo install ") || $0.hasPrefix("osascript ") })
+        XCTAssertEqual(try fx.stateJSON()["sleepDisabledByUs"] as? Bool, false)
+        XCTAssertTrue(fx.exists(fx.installedBackstop))
+    }
+
+    func testNativePackageKeepsTheOldInstallWhenTheUserCannotRestorePowerSettings() throws {
+        let script = try stageNativePackage()
+        try fx.writePreviousApp()
+        try "trusted".write(to: fx.plist, atomically: true, encoding: .utf8)
+        fx.setMode("sudo", "rule-not-effective")
+
+        let r = try fx.run(script, ["--from-package", fx.uid])
+
+        XCTAssertNotEqual(r.status, 0, r.stdout)
+        XCTAssertTrue(r.stderr.contains("pmset' is still not permitted"), r.stderr)
+        XCTAssertEqual(try fx.installedBinaryFirstLine(), "previous")
+        XCTAssertEqual(try String(contentsOf: fx.plist, encoding: .utf8), "trusted")
+        XCTAssertFalse(fx.calls().contains { $0.hasPrefix("launchctl ") })
+    }
+
     // MARK: - install.sh --app (a prebuilt bundle, as from a release zip)
 
     /// The private copy install.sh --app checks and installs, read from the
@@ -7150,6 +7267,7 @@ private final class ScriptFixture {
             esac ;;
         esac
         case "${1:-}:$mode" in
+          asuser:ok) exit 0 ;;
           bootout:print-hangs) exit 0 ;;
           bootout:ok|bootout:loaded-then-lost|bootout:no-then-error|bootout:bootstrap-fails) exit 0 ;;
           bootstrap:ok) exit 0 ;;

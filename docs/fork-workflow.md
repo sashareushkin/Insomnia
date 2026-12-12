@@ -80,8 +80,10 @@ skips are listed in the report; they do not silently become passes.
 The safe mode also uses `scripts/build-app.sh --output <report-dir>/package`
 to build an ad-hoc signed temporary `.app`. It checks the bundle identity,
 version/build metadata, plist, icon, backstop and any localized resources,
-then verifies the signature. It never installs or launches that bundle and
-does not change system settings. Reports, logs and build products are kept in
+then verifies the signature. On candidates with the native installer, it also
+builds the `.pkg`, verifies the embedded app and inspects the choices macOS
+Installer reads. Verification leaves the application and system settings alone.
+Reports, logs and build products are kept in
 the printed directory under the system temporary directory by default; an
 explicit `--report-dir` must also be outside the checkout. The report contains
 human-readable Markdown and machine-readable JSON. A local report does not
@@ -119,6 +121,24 @@ signature checks. Never move, replace or delete a running bundle or the bundle
 pinned by the recovery agent: retain it until the owner switches to a newer
 build. Temporary verification worktrees, logs and reports remain outside the
 checkout and are not retained as extra app builds.
+
+### Local macOS installer
+
+Open `Insomnia.pkg` from Finder on an Apple Silicon Mac with macOS 26 or later.
+If Insomnia is running, quit it from its menu and let it finish recovery before
+continuing. The macOS Installer requests administrator approval, sets up the
+four existing `pmset` permissions for the logged-in account, and installs
+`~/Applications/Insomnia.app` with its per-user recovery agent. The existing
+installer procedure checks for unfinished recovery and replaces the app and
+agent together under the same lock.
+
+The local package is unsigned and intended for direct use on the build Mac.
+Distribution to other Macs requires a Developer ID signing and notarization
+workflow. Build the package from an already verified app if needed.
+
+```sh
+scripts/build-installer.sh --app /path/to/Insomnia.app --output /path/to/Insomnia.pkg
+```
 
 ### Required-check migration
 

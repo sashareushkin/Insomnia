@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+if [[ $EUID != 0 || "${3:-}" != / ]]; then
+  echo "Insomnia can only be installed by macOS Installer on the startup disk." >&2
+  exit 1
+fi
+CONSOLE_UID="$(stat -f %u /dev/console)"
+if [[ ! "$CONSOLE_UID" =~ ^[0-9]+$ ]] || (( CONSOLE_UID < 501 )) ||
+    ! launchctl print "gui/$CONSOLE_UID" >/dev/null 2>&1; then
+  echo "Log in to the macOS account that will use Insomnia and reopen this package." >&2
+  exit 1
+fi
+
+CONTENTS="$(cd "$(dirname "$0")" && pwd -P)"
+STAGING="$(mktemp -d /private/tmp/insomnia-pkg.XXXXXX)"
+trap 'rm -rf "$STAGING"' EXIT
+install -m 555 "$CONTENTS/install.sh" "$STAGING/install.sh"
+install -m 444 "$CONTENTS/Insomnia.cdhash" "$STAGING/Insomnia.cdhash"
+ditto "$CONTENTS/Insomnia.app" "$STAGING/Insomnia.app"
+# The logged-in user needs read access to the staged bundle and script.
+# Publish that access only after ownership, ACLs and write permissions are set.
+chown -Rh root:wheel "$STAGING"
+chmod -R -N "$STAGING"
+chmod -R go-w "$STAGING"
+chmod 755 "$STAGING"
+
+cd /
+/usr/bin/env -i PATH="$PATH" HOME=/var/root USER=root TMPDIR=/private/tmp \
+  "$STAGING/install.sh" --from-package "$CONSOLE_UID"
